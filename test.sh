@@ -15,7 +15,7 @@ for cmd in "${commands[@]}"; do
     echo "$cmd"
     if $cmd; then
         output=$(taskset -c 0 ./a.out)
-        echo "$output" | tail -n 5
+        echo "$output" | tail -n 4
     else
         echo "Compilation failed for: $cmd"
     fi
