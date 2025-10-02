@@ -31,94 +31,78 @@ using f64 = double;
 
 ////////////////////////////////////
 
-// I consider my method to be quite good,
-// but overengineered. I will give my reasoning
-// for why certain things the way they are, in the comments
-// all throughout the code
+// This implementation works well but is somewhat overengineered.
+// The comments explain the design choices and how to interpret the results.
 
 ////////////////////////////////////
 // Conventions
 
-// We use the following notation
-// - range - the size of the working buffer we are accessing
-// - read - a single memory access of the working buffer
-// - sample - a set of reads, with averaged time
-// - range - a number of different bytes sample is randomly accessing
-// - count - a number of samples
+// Terminology used throughout:
+// - range — size (in bytes) of the working set within the buffer that we randomly access
+// - read — one memory access to the working buffer
+// - sample — a batch of reads for which we record the average per-read time
+// - count — number of reads per sample unless explicitly stated otherwise
 
 
 ////////////////////////////////////
 // Configuration
 
-// Perhaps it will make more sense once
-// I explain the algorithm in detail.
+// Some parts will make more sense after the algorithm is described.
 
 static struct Config {
     // Configuration for measuring size of L1 cache.
-    // OUTDATED!!!! For measuring size of L1 cache
-    // we now use cache_size2 algorithm
+    // Deprecated: kept for reference. Size is now measured by cache_size2.
     struct Size {
-        // to measure size algorithm will take samples on
-        // exponentially growing ranges. this is the base of
-        // the exponential function.
+        // The algorithm samples exponentially growing ranges; this is the base
+        // of that exponential growth.
         f64 range_size_exponent = 1.01;
-        // minimal increment of the range size.
+        // Minimal increment of the range size.
         usize range_size_min_increment = 64;
-        // assumed minimal size of l1
+        // Assumed minimal size of L1.
         usize min_size = 1024;
-        // assumed maximal size of l1
+        // Assumed maximal size of L1.
         usize max_size = 512 * 1024;
-        // number of significant bits in the size of l1,
-        // for example, setting it to 1 will limit search to
-        // powers of 2. setting it to 2 will allow
-        // cache size to be divisible by 3. setting it to 3
-        // will allow it to be divisible by 5, 7. and so on...
+        // Number of significant bits in the size of L1.
+        // For example, 1 limits search to powers of two; higher values allow
+        // finer steps between powers of two.
         u8 size_significant_bits = 3;
-        // Algorithm is going to sample the range repeatedly,
-        // until the standard deviation of the sample
-        // becomes less than this value. Measured in nanoseconds.
+        // The algorithm samples repeatedly until the standard deviation of the
+        // sample becomes less than this value (nanoseconds).
         f64 target_max_std = INFINITY;
-        // For every sample, we don't consider all the times,
-        // but only the ones that are within this quantile.
+        // For each sample, only keep times within this quantile range.
         f64 cut_quantile_low = 0.05;
         f64 cut_quantile_high = 0.95;
-        // Number of memory assesses to perform per sample.
+        // Number of memory accesses to perform per sample.
         usize count_per_sample = 2e5;
         // Minimal number of samples to perform per range.
         usize min_samples_per_range = 100;
         // Minimal number of points to perform regression on.
         usize min_points_for_regression = 4;
-        // If top result gets score this many times higher than the second
-        // best, we consider the search successful. Otherwise,
-        // program will proceed with a warning.
+        // If the best score is this many times higher than the second best,
+        // we consider the search successful. Otherwise, proceed with a warning.
         f64 top_result_relative_threshold = 10;
     } size;
 
     // Configuration for measuring size of L1 cache.
     struct Size2 {
-        // assumed minimal size of l1
+        // Assumed minimal size of L1.
         usize min_size = 1024;
-        // assumed maximal size of l1
+        // Assumed maximal size of L1.
         usize max_size = 512 * 1024;
-        // number of significant bits in the size of l1,
-        // for example, setting it to 1 will limit search to
-        // powers of 2. setting it to 2 will allow
-        // cache size to be divisible by 3. setting it to 3
-        // will allow it to be divisible by 5, 7. and so on...
+        // Number of significant bits in the size of L1.
+        // 1 limits search to powers of two; higher values allow finer steps.
         u8 size_significant_bits = 2;
-        // Number of memory assesses to perform per sample.
+        // Number of memory accesses to perform per sample.
         usize count_per_sample = 2e5;
-        // Number of samples to train regression on
+        // Number of samples to train regression on.
         usize num_train_samples = 1e4;
-        // Number of samples to test regression on
+        // Number of samples to test regression on.
         usize num_test_samples = 1e4;
-        // Robustness parameter for regression, lesser values
-        // make it more robust to outliers.
+        // Robustness parameter for regression; smaller values increase robustness
+        // to outliers.
         f64 nu = 5;
-        // To estimate the standard deviation of the sample,
-        // we use Method of Moments, which requires
-        // robust input. By cutting the quantiles, we ensure
-        // that the input is robust.
+        // To estimate the standard deviation using the Method of Moments, we
+        // use quantile cuts to make the input more robust.
         f64 cut_quantile_low = 0.05;
         f64 cut_quantile_high = 0.95;
     } size2;
@@ -127,35 +111,31 @@ static struct Config {
     struct Latency {
         // Number of samples to perform.
         usize samples = 1e3;
-        // Number of memory assesses to perform per sample.
+        // Number of memory accesses to perform per sample.
         usize count = 1e6;
-        // Algorithm is going to sample the range repeatedly,
-        // until the standard deviation of the sample
-        // becomes less than this value. Measured in nanoseconds.
+        // The algorithm samples repeatedly until the standard deviation of the
+        // sample becomes less than this value (nanoseconds).
         f64 target_max_std = INFINITY; // 0.1
-        // For every sample, we don't consider all the times,
-        // but only the ones that are within this quantile.
+        // For each sample, only keep times within this quantile range.
         f64 cut_quantile_low = 0.05;
         f64 cut_quantile_high = 0.95;
     } latency;
 
     // Configuration for measuring line size of L1 cache.
     struct Line {
-        // left for historical reasons, do nothing
+        // Left for historical reasons
         f64 alpha = 1e-4;
         f64 beta = 1e-3;
-        // Number of steps from one accepting condition
-        // to another in 1bit-quantized SPRT.
+        // Number of steps from one accepting condition to another
+        // in 1-bit-quantized SPRT.
         f64 total_steps = 1000;
-        // Number of memory assesses to perform per sample.
+        // Number of memory accesses to perform per sample.
         f64 count = 1e6;
         // The "delay" between accessing the same line.
-        // Note that this number is actually doubled,
-        // e.g. if it is set to 10, then between accessing the
-        // same line there will be 19 memory accesses.
+        // Note: effectively doubled; if set to 10, there will be 19 accesses
+        // between touching the same line.
         usize skip_iterations = 10;
-        // Minimum number of bits in the line offset.
-        // Essentially, set's the minimal line size to 2^min_bits bytes.
+        // Minimum number of bits in the line offset (min line size is 2^min_bits bytes).
         u8 min_bits = 3;
         // Maximum number of bits in the line offset.
         u8 max_bits = 10;
@@ -163,25 +143,24 @@ static struct Config {
 
     // Configuration for measuring associativity of L1 cache.
     struct Associativity {
-        // left for historical reasons, ignore
+        // Left for historical reasons
         f64 alpha = 1e-4;
         f64 beta = 1e-3;
-        // Number of steps from one accepting condition
-        // to another in 1bit-quantized SPRT.
+        // Number of steps from one accepting condition to another
+        // in 1-bit-quantized SPRT.
         f64 total_steps = 1000;
-        // Number of memory assesses to perform per sample.
+        // Number of memory accesses to perform per sample.
         usize count = 1e6;
     } assoc;
 
     // Minimal assumed ratio of L2 to L1 cache size.
-    // e.g. when set to 4, means L2 is assumed to be
-    // at least 4 times larger than L1.
+    // e.g., when set to 4, L2 is assumed to be at least 4x larger than L1.
     usize l2_to_l1_ratio = 4;
 
-    // Something divisible by page size
+    // Page-aligned to a multiple of this value.
     usize max_page_size = 256 * 1024;
 
-    // A byte to fill the entire working buffer with.
+    // Byte value to fill the entire working buffer with.
     i8 fill = 13;
 } config{};
 
@@ -270,7 +249,11 @@ struct RobustRegressionResult {
 // A more robust linear regression where errors are assumed to follow
 // Student's t-distribution. nu is the degrees of freedom.
 // Computed using EM algorithm.
-static RobustRegressionResult robust_linear_regression(const nc::NdArray<f64> &x, const nc::NdArray<f64> &y, f64 nu) {
+static RobustRegressionResult robust_linear_regression(
+    const nc::NdArray<f64> &x,
+    const nc::NdArray<f64> &y,
+    f64 nu
+) {
     auto beta = nc::dot(
         nc::linalg::inv(nc::dot(x.transpose(), x)),
         nc::dot(x.transpose(), y)
@@ -299,7 +282,11 @@ static RobustRegressionResult robust_linear_regression(const nc::NdArray<f64> &x
 }
 
 // Computes the average log-likelihood of the robust linear regression.
-f64 robust_log_likelihood(const RobustRegressionResult &regression, const nc::NdArray<f64> &x, const nc::NdArray<f64> y, f64 nu) {
+f64 robust_log_likelihood(
+    const RobustRegressionResult &regression,
+    const nc::NdArray<f64> &x, const nc::NdArray<f64> y,
+    f64 nu
+) {
     f64 n = y.shape().rows;
     auto residuals = y - nc::dot(x, regression.beta);
 
@@ -456,6 +443,7 @@ using Rng = Xorshift64;
 
 ////////////////////////////////////
 
+
 // Before we continue, I'd like to point out that I, (perhaps mistakenly),
 // don't store the next access index in the working buffer itself.
 
@@ -466,7 +454,32 @@ using Rng = Xorshift64;
 // In fact, the entire working buffer is filled with meaningless data.
 
 // This is both a blessing and a curse, and it comes with
-// complexity and precision trade-offs that will be discussed later.
+// complexity and precision trade-offs.
+
+// On one hand, this allows for insane flexibility. We are not
+// limited by the size of the working buffer, and we can
+// perform way cooler sampling patterns without being
+// afraid of getting into loops.
+
+// This also gives complete protections from future cache improvements,
+// like data-dependent prefetching.
+
+// On the other hand, we have to generate random numbers.
+// This itself, requires memory accesses, unless implemented
+// carefully. We can't let RNG be done in parallel with read
+// operations, so we will need to keep track of pipelining side
+// effects.
+
+// Worst of all, the entire plan can get ruined because of the
+// miscompilation. This solution is way more sensitive to
+// the code surrounding the reads.
+
+// And worst of all, the code being generated with -O0 is terrible.
+// It does not inline RNG calls, it does not optimize memory access at all,
+// it solves register allocation terribly.
+
+// This, unfortunately, makes this program require -O1 or higher to be
+// able to work correctly.
 
 ////////////////////////////////////
 // We need pretty good uniform distributions for our experiments,
@@ -1220,7 +1233,6 @@ BitSprtResult bit_sprt(
         constexpr i32 display_width = 32;
         char line[display_width + 1];
         line[display_width] = 0;
-        std::fill_n(line, display_width, ' ');
         std::cout << h0 << std::setw(display_width - 13) << h1 << "\n";
         std::cout << "Sample: " << sample << "\n";
         std::stringstream left_buf, right_buf;
