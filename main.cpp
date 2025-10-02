@@ -9,13 +9,12 @@
 #include <queue>
 #include <map>
 
-#define TB_IMPL
-#define TB_OPT_ATTR_W 32
 #define NUMCPP_NO_USE_BOOST
 
 #include <cassert>
 #include <cstring>
 #include <NumCpp.hpp>
+#include <ranges>
 
 using u8 = uint8_t;
 using u16 = uint16_t;
@@ -38,6 +37,17 @@ using f64 = double;
 // all throughout the code
 
 ////////////////////////////////////
+// Conventions
+
+// We use the following notation
+// - range - the size of the working buffer we are accessing
+// - read - a single memory access of the working buffer
+// - sample - a set of reads, with averaged time
+// - range - a number of different bytes sample is randomly accessing
+// - count - a number of samples
+
+
+////////////////////////////////////
 // Configuration
 
 // Perhaps it will make more sense once
@@ -45,22 +55,24 @@ using f64 = double;
 
 static struct Config {
     // Configuration for measuring size of L1 cache.
+    // OUTDATED!!!! For measuring size of L1 cache
+    // we now use cache_size2 algorithm
     struct Size {
-        // To measure size algorithm will take samples on
-        // exponentially growing ranges. This is the base of
+        // to measure size algorithm will take samples on
+        // exponentially growing ranges. this is the base of
         // the exponential function.
         f64 range_size_exponent = 1.01;
-        // Minimal increment of the range size.
+        // minimal increment of the range size.
         usize range_size_min_increment = 64;
-        // Assumed minimal size of L1
+        // assumed minimal size of l1
         usize min_size = 1024;
-        // Assumed maximal size of L1
+        // assumed maximal size of l1
         usize max_size = 512 * 1024;
-        // Number of significant bits in the size of L1,
-        // For example, setting it to 1 will limit search to
-        // powers of 2. Setting it to 2 will allow
-        // cache size to be divisible by 3. Setting it to 3
-        // will allow it to be divisible by 5, 7. And so on...
+        // number of significant bits in the size of l1,
+        // for example, setting it to 1 will limit search to
+        // powers of 2. setting it to 2 will allow
+        // cache size to be divisible by 3. setting it to 3
+        // will allow it to be divisible by 5, 7. and so on...
         u8 size_significant_bits = 3;
         // Algorithm is going to sample the range repeatedly,
         // until the standard deviation of the sample
@@ -81,6 +93,35 @@ static struct Config {
         // program will proceed with a warning.
         f64 top_result_relative_threshold = 10;
     } size;
+
+    // Configuration for measuring size of L1 cache.
+    struct Size2 {
+        // assumed minimal size of l1
+        usize min_size = 1024;
+        // assumed maximal size of l1
+        usize max_size = 512 * 1024;
+        // number of significant bits in the size of l1,
+        // for example, setting it to 1 will limit search to
+        // powers of 2. setting it to 2 will allow
+        // cache size to be divisible by 3. setting it to 3
+        // will allow it to be divisible by 5, 7. and so on...
+        u8 size_significant_bits = 2;
+        // Number of memory assesses to perform per sample.
+        usize count_per_sample = 2e5;
+        // Number of samples to train regression on
+        usize num_train_samples = 1e4;
+        // Number of samples to test regression on
+        usize num_test_samples = 1e4;
+        // Robustness parameter for regression, lesser values
+        // make it more robust to outliers.
+        f64 nu = 5;
+        // To estimate the standard deviation of the sample,
+        // we use Method of Moments, which requires
+        // robust input. By cutting the quantiles, we ensure
+        // that the input is robust.
+        f64 cut_quantile_low = 0.05;
+        f64 cut_quantile_high = 0.95;
+    } size2;
 
     // Configuration for measuring latency of L1 cache.
     struct Latency {
@@ -155,6 +196,15 @@ static struct Config {
 #define NOINLINE
 #endif
 
+#if defined(__GNUC__)
+#define OPTIMIZED __attribute__((optimize("O2")))
+#elif defined(__clang__)
+#define OPTIMIZED __attribute__((optimize("O2")))
+#else
+#define OPTIMIZED
+#endif
+
+// Erases the last `count` lines from the console.
 void erase_lines(int count) {
     if (count > 0) {
         std::cout << "\x1b[2K";
@@ -166,7 +216,7 @@ void erase_lines(int count) {
 }
 
 template <typename T>
-static T sq(T x) {
+static T sq(const T &x) {
     return x * x;
 }
 
@@ -180,7 +230,10 @@ static T remap(T t, T a, T b, Q c, Q d) {
     return c + (d - c) * (t - a) / (b - a);
 }
 
-static usize round_up_to_binary_digits(usize x, i32 n_digits) {
+// Rounds `x` to the nearest power of 2 with `n_digits` significant bits.
+// e.g. 0b101010, 3 -> 0b101000
+// e.g. 0b101110, 3 -> 0b110000
+static usize round_to_binary_digits(usize x, i32 n_digits) {
     i32 drop = std::max(std::bit_width(x) - n_digits, 0);
     usize rounded_down = x >> drop << drop;
     usize rounded_up = rounded_down + (1 << drop);
@@ -188,6 +241,7 @@ static usize round_up_to_binary_digits(usize x, i32 n_digits) {
     return rounded_up;
 }
 
+// A volatile pointer to a working buffer.
 using WorkBuf = volatile i8 *;
 
 struct LinearRegressionResult {
@@ -195,7 +249,8 @@ struct LinearRegressionResult {
     f64 r2;
 };
 
-static LinearRegressionResult solve_linear_regression(nc::NdArray<f64> x, nc::NdArray<f64> y) {
+// Solves linear regression and computes R^2.
+static LinearRegressionResult solve_linear_regression(const nc::NdArray<f64> &x, const nc::NdArray<f64> &y) {
     auto beta = nc::dot(
         nc::linalg::inv(nc::dot(x.transpose(), x)),
         nc::dot(x.transpose(), y)
@@ -207,7 +262,58 @@ static LinearRegressionResult solve_linear_regression(nc::NdArray<f64> x, nc::Nd
     return LinearRegressionResult{beta, 1 - ssr / sst};
 }
 
+struct RobustRegressionResult {
+    nc::NdArray<f64> beta;
+    f64 sigma2;
+};
 
+// A more robust linear regression where errors are assumed to follow
+// Student's t-distribution. nu is the degrees of freedom.
+// Computed using EM algorithm.
+static RobustRegressionResult robust_linear_regression(const nc::NdArray<f64> &x, const nc::NdArray<f64> &y, f64 nu) {
+    auto beta = nc::dot(
+        nc::linalg::inv(nc::dot(x.transpose(), x)),
+        nc::dot(x.transpose(), y)
+    );
+
+    auto residuals = y - nc::dot(x, beta);
+
+    f64 sigma2 = nc::var(residuals).item();
+
+    while (true) {
+        // E-step
+        auto lambdas = (nu + 1) / (nu + sq(residuals) / sigma2);
+
+        // M-step
+        auto old_beta = beta;
+        beta = nc::dot(
+            nc::linalg::inv(nc::dot(x.transpose(), lambdas * x)),
+            nc::dot(x.transpose(), lambdas * y)
+        );
+        residuals = y - nc::dot(x, beta);
+        sigma2 = nc::mean(lambdas * sq(residuals)).item();
+        if (nc::sum(sq(old_beta - beta)).item() < 1e-8) break;
+    }
+
+    return RobustRegressionResult{beta, sigma2};
+}
+
+// Computes the average log-likelihood of the robust linear regression.
+f64 robust_log_likelihood(const RobustRegressionResult &regression, const nc::NdArray<f64> &x, const nc::NdArray<f64> y, f64 nu) {
+    f64 n = y.shape().rows;
+    auto residuals = y - nc::dot(x, regression.beta);
+
+    f64 log_likelihood = n * (
+        std::lgamma((nu + 1) / 2) - std::lgamma(nu / 2) -
+        0.5 * std::log(nu * M_PI) - 0.5 * std::log(regression.sigma2)
+    ) - 0.5 * (nu + 1) * nc::sum(nc::log(1.0 + sq(residuals) / (nu * regression.sigma2))).item();
+
+    return log_likelihood / n;
+}
+
+
+// A normal distribution.
+// Assumed to be independent of other random variables in operations.
 struct Normal {
     f64 mean, variance;
 
@@ -217,7 +323,7 @@ struct Normal {
         return os;
     }
 
-    f64 log_pdf(f64 x) const {
+    [[nodiscard]] f64 log_pdf(f64 x) const {
         return -0.5 * sq(x - mean) / variance - 0.5 * std::log(2 * M_PI * variance);
     }
 
@@ -239,6 +345,9 @@ struct Normal {
 };
 
 
+// Estimates the mean and variance of a distribution using the CLT
+// on cut of the distribution to improve robustness.
+// q_low and q_high are the quantiles of the distribution to cut.
 static Normal quantile_range_clt(const std::vector<f64> &a, f64 q_low, f64 q_high) {
     usize n = a.size();
     usize low = std::floor(q_low * n);
@@ -263,9 +372,58 @@ static Normal quantile_range_clt(const std::vector<f64> &a, f64 q_low, f64 q_hig
 }
 
 
+// High-precision timer for performance measurements
+class Timer {
+    std::chrono::steady_clock::time_point start_time;
+
+public:
+    Timer() : start_time(std::chrono::steady_clock::now()) {}
+
+    [[nodiscard]] f64 measure_ns() const {
+        auto end_time = std::chrono::steady_clock::now();
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - start_time).count();
+    }
+
+    [[nodiscard]] f64 measure_s() const {
+        return measure_ns() / 1e9;
+    }
+};
+
+
+// A progress bar for console output.
+template<typename T>
+struct ProgressBar {
+    T start, end;
+    Timer timer;
+
+    ProgressBar(T start, T end) : start(start), end(end), timer() {
+        std::cout << "\n";
+    }
+
+    void update(T current) {
+        f64 progress = ((f64)current - (f64)start) / ((f64)end - (f64)start);
+        f64 elapsed = timer.measure_s();
+        f64 eta = elapsed / progress - elapsed;
+
+        constexpr i32 width = 30;
+
+        i32 num_dots = (i32)std::round(progress * width);
+
+        erase_lines(2);
+        std::cout << "[";
+        for (i32 i = 0; i < width; i++) std::cout << (i < num_dots ? '.' : ' ');
+        std::cout << "] eta: " << std::fixed << std::setprecision(2) << eta << "s" << std::endl;
+    }
+
+    ~ProgressBar() {
+        erase_lines(2);
+    }
+};
+
 ////////////////////////////////////
 // Fast xorshift64 RNG, only takes 1 qword
-
+// and has a strong ordering of instructions within
+// a single call to next().
 struct Xorshift64 {
     u64 state;
 
@@ -296,26 +454,19 @@ struct Xorshift64 {
 
 using Rng = Xorshift64;
 
-
 ////////////////////////////////////
-// High-precision timer for performance measurements
 
-class Timer {
-    std::chrono::steady_clock::time_point start_time;
+// Before we continue, I'd like to point out that I, (perhaps mistakenly),
+// don't store the next access index in the working buffer itself.
 
-public:
-    Timer() : start_time(std::chrono::steady_clock::now()) {}
+// By that I mean that to orchestrate a sample, one may
+// have a working buffer filled with indexes of the
+// reads. I don't do that. I have a random number generator
+// which I use to generate the next access index.
+// In fact, the entire working buffer is filled with meaningless data.
 
-    [[nodiscard]] f64 measure_ns() const {
-        auto end_time = std::chrono::steady_clock::now();
-        return std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - start_time).count();
-    }
-
-    [[nodiscard]] f64 measure_s() const {
-        return measure_ns() / 1e9;
-    }
-};
-
+// This is both a blessing and a curse, and it comes with
+// complexity and precision trade-offs that will be discussed later.
 
 ////////////////////////////////////
 // We need pretty good uniform distributions for our experiments,
@@ -324,9 +475,13 @@ public:
 // of a divisor (powers of 2 are never rejected, 2^n+1 is rejected half the time).
 // So as `idiv`/`div` instructions on x64
 // (on alder lake latency is anywhere from 11 to 44 cycles).
-// Multiplication usually is, though. This makes measurements
+// Multiplication usually is, though*. This makes measurements
 // significantly more robust, improving sampled standard deviation
 // of means of 100 samples from an order of 0.01ns to an order of 0.001ns.
+
+// * I say "usually" because I believe there are exceptions
+// (very old x86?) but it's not like this program is going
+// to compile on anything that old.
 
 // https://gmplib.org/~tege/divcnst-pldi94.pdf
 
@@ -352,6 +507,37 @@ struct Divisor {
 
 ////////////////////////////////////
 
+// The function that does the actual reads.
+// Reminder: the entire working buffer is filled with byte of config.fill.
+
+// The function is marked as NOINLINE to (maybe?) help with register spilling.
+
+// rng1 and rng2 are random number generators the function is alternating between.
+// Alternation may help to improve the quality of the random numbers, but it's
+// rarely relied on. The real reason for alternation is to implement a measurement
+// of line size.
+// Consider this: what if two generators are initialized with the same seed?
+// This means each read will be done twice. What if we offset one generator by a
+// few .next calls? Then all reads will be repeated some short time later.
+
+// buf is the working buffer.
+
+// range is the divisor used to convert random numbers to indexes.
+// We would like to read from a random index, but RNG generates
+// a u64. How do we convert it to an index in [0, range)?
+// Take a modulo, except, not quite modulo, because we want to
+// avoid division since it's not constant time.
+
+// insert_bits, insert_shift, even_offset and odd_offsets allow
+// to modify the random number generated.
+// insert_bits is the number of zeros to insert into the random number,
+// and insert_shift is the position of the insert. For example,
+// if insert_bits is 2 and insert_shift is 3, the random number
+// 0b1111 will be converted to 0b100111.
+// even_offset and odd_offset are added to the index before it's used to access the buffer,
+// even_offset is for operations done by rng1, and odd_offset is for odd operations
+// done by rng2. Then the modulo is taken.
+
 NOINLINE void do_reads(
     Rng &rng1, Rng &rng2,
     WorkBuf buf,
@@ -359,39 +545,74 @@ NOINLINE void do_reads(
     u8 insert_bits = 0, u8 insert_shift = 0,
     usize even_offset = 0, usize odd_offset = 0
 ) {
+    // Copy rngs to avoid tapping into memory every iteration.
     Rng r1 = rng1;
     Rng r2 = rng2;
     usize mask = (1 << insert_shift) - 1;
     count /= 2;
+    i8 fill = config.fill;
     for (usize i = 0; i < count; i++) {
-        usize index = r1.next();
+        // take a random index. As said in RNG, this does a
+        // sequences of strongly ordered instructions.
+        // All instructions run in constant time on all modern processors
+        // known to me.
+        u32 index = r1.next();
+        // insert bits into the index. This is the only part
+        // which can be done in parallel, but
+        // 1) it's in-between reads
+        // 2) it's very simple
+        // so here parallelization won't ruin our measurements.
         index = (index & mask) | ((index & ~mask) << insert_bits);
-        // std::cout << std::hex << (index + even_offset) % range << " ";
+        // compute index and read the value from the buffer.
         i8 value = buf[(index + even_offset) % range];
-        r2.state += value - config.fill;
+        // Update rng state. This is required so that
+        // CPU would not be able to reorder instructions
+        // and begin generating next random number
+        // before the previous read is finished.
+        // WE DON'T WANT PIPELINING TO SCREW US OVER!
+        r2.state += value - fill;
+        // repeat for the other RNG.
         index = r2.next();
         index = (index & mask) | ((index & ~mask) << insert_bits);
         value = buf[(index + odd_offset) % range];
-        // std::cout << std::hex << (index + odd_offset) % range << "  ";
-        r1.state += value - config.fill;
+        r1.state += value - fill;
     }
     rng1 = r1;
     rng2 = r2;
 }
 
+
+NOINLINE void do_reads_simple(
+    Rng &rng,
+    WorkBuf buf,
+    Divisor range, usize count
+) {
+    Rng r = rng;
+    i8 fill = config.fill;
+    for (usize i = 0; i < count; i++) {
+        u32 index = r.next();
+        i8 value = buf[index % range];
+        r.state += value - fill;
+    }
+    rng = r;
+}
+
+
 ////////////////////////////////////
 
+// OUTDATED!!! Can be skipped.
+
 namespace cache_size {
-    f64 do_sample(Rng &rng1, Rng &rng2, WorkBuf buf, usize range) {
+    f64 do_sample(Rng &rng, WorkBuf buf, usize range) {
         usize count = config.size.count_per_sample;
         Divisor range_d(range);
 
         // preload cache
-        do_reads(rng1, rng2, buf, range_d, range);
+        do_reads_simple(rng, buf, range_d, range);
 
         Timer timer{};
 
-        do_reads(rng1, rng2, buf, range_d, count);
+        do_reads_simple(rng, buf, range_d, count);
 
         return timer.measure_ns() / static_cast<f64>(count);
     }
@@ -433,8 +654,7 @@ namespace cache_size {
             worklist.emplace(INFINITY, i, 0);
         }
 
-        Rng rng1 = Rng::seed_with_time();
-        Rng rng2 = rng1.distinct();
+        Rng rng = Rng::seed_with_time();
 
         Timer measurements_timer{};
 
@@ -447,7 +667,7 @@ namespace cache_size {
             worklist.pop();
 
             auto &m = measurements[i];
-            f64 sample = do_sample(rng1, rng2, buf, m.range);
+            f64 sample = do_sample(rng, buf, m.range);
             m.samples.push_back(sample);
 
             auto [mean, variance] = quantile_range_clt(
@@ -559,7 +779,7 @@ namespace cache_size {
             f64 score = 1 / left_reg.r2 / (1 - right_reg.r2);
 
             usize l1_est = (usize)std::clamp(l1_size, (f64)config.size.min_size, (f64)config.size.max_size);
-            usize rounded_size = round_up_to_binary_digits(l1_est, config.size.size_significant_bits);
+            usize rounded_size = round_to_binary_digits(l1_est, config.size.size_significant_bits);
             scores[rounded_size] += score;
         }
 
@@ -588,6 +808,247 @@ namespace cache_size {
 
 ////////////////////////////////////
 
+// Measures cache size.
+
+namespace cache_size2 {
+    // Simplest variation of sampling function we will see
+    // 1. Preloads cache to make sure the behavior is uniform
+    //    throughout the measurements
+    // 2. Do count reads to any byte from [0, range) and
+    //    measure the time it takes to do so per single read.
+    f64 do_sample(Rng &rng, WorkBuf buf, usize range) {
+        usize count = config.size2.count_per_sample;
+        Divisor range_d(range);
+
+        do_reads_simple(rng, buf, range_d, range);
+
+        Timer timer{};
+
+        do_reads_simple(rng, buf, range_d, count);
+
+        return timer.measure_ns() / static_cast<f64>(count);
+    }
+
+    usize experiment(WorkBuf buf) {
+        // Consider the function of time it takes to read a byte
+        // If range is at most L1 size, it will always take
+        // about constant time. If range is
+        // larger than L1 size, it will take
+        // L1_size / range * t1 + (1 - L1_size / range) * t2,
+        // where t1 is time to access L1 and t2 is time to access L2.
+
+        // This means that function behaves like constant, then hyperbola
+        // (or linear of 1/range). We can fit it with linear regression.
+        // Except, let's use a more robust method of linear regression
+        // with Student t-errors.
+
+        f64 delta = 1 + 3 / (f64)(1 << config.size2.size_significant_bits);
+        f64 min_size = (f64)config.size2.min_size / delta;
+        f64 max_size = (f64)config.size2.max_size * delta;
+        f64 log_min_size = std::log(min_size);
+        f64 log_max_size = std::log(max_size);
+
+        Rng rng = Rng::seed_with_time();
+        // The training set is
+        // what we will use to fit the models
+        // The test set is what we will use to check how well
+        // the models fit the data.
+        std::vector<f64> x_train, y_train, x_test, y_test;
+        // x are ranges, y are times
+
+        x_train.reserve(config.size2.num_train_samples);
+        y_train.reserve(config.size2.num_train_samples);
+        x_test.reserve(config.size2.num_test_samples);
+        y_test.reserve(config.size2.num_test_samples);
+
+        for (usize i = 0; i < config.size2.num_train_samples; i++) {
+            f64 x = (u32)rng.next() / (f64)std::numeric_limits<u32>::max();
+            x = lerp(x, std::log(min_size), std::log(max_size));
+            x_train.push_back(std::exp(x));
+        }
+
+        std::ranges::sort(x_train);
+
+        {
+            std::cout << "Preparing training set... This will take a while..." << std::endl;
+            ProgressBar<usize> pb{0, config.size2.num_train_samples};
+            for (int i = 0; i < config.size2.num_train_samples; i++) {
+                pb.update(i);
+                usize range = std::clamp((usize)x_train[i], (usize)min_size, (usize)max_size);
+                y_train.push_back(do_sample(rng, buf, range));
+            }
+        }
+
+        for (usize i = 0; i < config.size2.num_test_samples; i += 2) {
+            f64 x = std::exp(remap(
+                (f64)i,
+                0.0, (f64)config.size2.num_test_samples - 1,
+                log_min_size, log_max_size
+            ));
+            x_test.push_back(x);
+            x_test.push_back(x);
+        }
+
+        f64 nu = config.size2.nu;
+
+        // We will use method of moments to estimate the variance of expected errors
+        // in perfectly-fit model by fitting variance from differences of repeated measurements.
+        std::vector<f64> sq_differences;
+        sq_differences.reserve((config.size2.num_test_samples + 1) / 2);
+
+        {
+            std::cout << "Preparing testing set... This will take a while..." << std::endl;
+            ProgressBar<usize> pb{0, config.size2.num_test_samples};
+            for (int i = 0; i < config.size2.num_test_samples; i += 2) {
+                pb.update(i);
+                usize range = std::clamp((usize)x_test[i], (usize)min_size, (usize)max_size);
+                f64 y1 = do_sample(rng, buf, range);
+                f64 y2 = do_sample(rng, buf, range);
+                y_test.push_back(y1);
+                y_test.push_back(y2);
+                sq_differences.push_back(sq(y1 - y2));
+            }
+        }
+
+        std::ranges::sort(sq_differences);
+        f64 mean_sq_diff = quantile_range_clt(
+            sq_differences,
+            config.size2.cut_quantile_low,
+            config.size2.cut_quantile_high
+        ).mean;
+        f64 sigma2 = (nu - 2) / (2 * nu) * mean_sq_diff;
+
+        auto select_range = [&](const std::vector<f64> &x, const std::vector<f64> &y, f64 low, f64 high) {
+            auto min_it_x = std::ranges::lower_bound(x, low);
+            auto max_it_x = std::ranges::upper_bound(x, high);
+            auto x_arr = nc::fromiter<f64>(min_it_x, max_it_x).transpose();
+            auto min_it_y = y.begin() + (min_it_x - x.begin());
+            auto max_it_y = y.begin() + (max_it_x - x.begin());
+            auto y_arr = nc::fromiter<f64>(min_it_y, max_it_y).transpose();
+            return std::make_pair(x_arr, y_arr);
+        };
+
+        auto select_train_range = [&](f64 low, f64 high) {
+            return select_range(x_train, y_train, low, high);
+        };
+
+        auto select_test_range = [&](f64 low, f64 high) {
+            return select_range(x_test, y_test, low, high);
+        };
+
+        std::vector<std::pair<f64, usize>> results;
+
+        // try different range sizes
+        for (
+            usize range = round_to_binary_digits(config.size2.min_size, config.size2.size_significant_bits);
+            range <= config.size2.max_size;
+            range += 1 << std::max(0, std::bit_width(range) - config.size2.size_significant_bits)
+        ) {
+            f64 min_x = (f64)range / delta;
+            f64 mid = (f64)range;
+            f64 max_x = (f64)range * delta;
+
+            auto [left_x, left_y] = select_train_range(min_x, mid);
+            auto [left_full_x, left_full_y] = select_train_range(0, mid);
+            auto [right_x, right_y] = select_train_range(mid, max_x);
+
+            // Example of how the data looks like:
+            // L2^                                   _______
+            //   |                             ___---
+            //   |                         _--*
+            //   |                       -*
+            //   |                      /
+            //   |                     /
+            // L1|_____________________|
+            //   |
+            //   +----------------------------------------> range
+
+            // Fit four models:
+
+            // First fits well if samples immediately to the left of the range behave like constant.
+            // aligning it to the plot above, it's here:
+            //   ----------------------|         ....-----
+            auto left_reg = robust_linear_regression(nc::hstack<f64>({
+                nc::ones_like<f64>(left_y)
+            }), left_y, nu);
+
+            // Second fits well if ALL samples to the left of the range behave like constant.
+            //    ---------------------|
+            auto left_full_reg = robust_linear_regression(nc::hstack<f64>({
+                nc::ones_like<f64>(left_full_y)
+            }), left_full_y, nu);
+
+            // Third fits well if samples immediately to the right of the range behave like hyperbola
+            // (everywhere? whatever) used to normalize the fourth one
+            //    ---------------------|--------------------
+            auto right_reg = robust_linear_regression(nc::hstack<f64>({
+                nc::ones_like<f64>(right_y), 1.0 / right_x
+            }), right_y, nu);
+
+            // Fourth fits well if samples immediately to the right of the range behave like constant.
+            //   -------------------..  |         ....-----
+            auto right_const_reg = robust_linear_regression(nc::hstack<f64>({
+                nc::ones_like<f64>(right_x)
+            }), right_y, nu);
+
+
+            // The perfect range is the one where
+            // 1, 2, and 3 fit well
+            // but 4 does not.
+
+            left_reg.sigma2 = sigma2;
+            left_full_reg.sigma2 = sigma2;
+            right_reg.sigma2 = sigma2;
+            right_const_reg.sigma2 = sigma2;
+
+            auto [left_tx, left_ty] = select_test_range(min_x, mid);
+            auto [left_full_tx, left_full_ty] = select_test_range(0, mid);
+            auto [right_tx, right_ty] = select_test_range(mid, max_x);
+
+            f64 likelihood_left = robust_log_likelihood(left_reg, nc::hstack<f64>({
+                nc::ones_like<f64>(left_ty)
+            }), left_ty, nu);
+            std::cout << "range=" << range << ", beta=" << left_reg.beta.item() << ", like=" << likelihood_left << ", n=" << left_tx.shape().rows << std::endl;
+
+            f64 likelihood_left_full = robust_log_likelihood(left_full_reg, nc::hstack<f64>({
+                nc::ones_like<f64>(left_full_ty)
+            }), left_full_ty, nu);
+            std::cout << "range=" << range << ", beta=" << left_full_reg.beta.item() << ", like=" << likelihood_left_full << ", n=" << left_full_ty.shape().rows << std::endl;
+
+            f64 likelihood_right = robust_log_likelihood(right_reg, nc::hstack<f64>({
+                nc::ones_like<f64>(right_ty), 1.0 / right_tx
+            }), right_ty, nu);
+            std::cout << "range=" << range << ", beta=" << left_reg.beta.item() << ", like=" << likelihood_right << ", n=" << right_tx.shape().rows << std::endl;
+
+            f64 likelihood_right_const = robust_log_likelihood(right_const_reg, nc::hstack<f64>({
+                nc::ones_like<f64>(right_ty)
+            }), right_ty, nu);
+            std::cout << "range=" << range << ", beta=" << left_reg.beta.item() << ", like=" << likelihood_right_const << ", n=" << right_tx.shape().rows << "\n" << std::endl;
+
+            // The score is the sum of the log-likelihoods of the first three models
+            // that should fit well, minus the log-likelihood of the fourth model
+            // that should not fit well.
+            f64 score = likelihood_left_full + likelihood_left + (likelihood_right - likelihood_right_const) * 3;
+            results.emplace_back(score, range);
+        }
+
+        std::ranges::sort(results, [](const auto &a, const auto &b) {
+            return a.first > b.first;
+        });
+
+        std::cout << "Top 5 best cache size estimations:" << std::endl;
+        for (auto [log_lik, size] : results | std::views::take(5)) {
+            std::cout << std::setw(8) << std::right << size << ": " << log_lik << std::endl;
+        }
+
+        return results.front().second;
+    }
+}
+
+////////////////////////////////////
+
+// Estimate latency of a single read through do_reads
+// function in L1 and L2 caches
 namespace latency {
     f64 do_sample(Rng &rng1, Rng &rng2, WorkBuf buf, usize range) {
         usize count = config.latency.count;
@@ -661,6 +1122,19 @@ namespace latency {
 }
 
 ////////////////////////////////////
+
+// SPRT test checks if the random value is
+// from the first or the second distribution.
+
+// Imagine we are trying to check if certain
+// sample mostly hits L1 or L2. We can test
+// the sample against distributions of latencies
+// of L1 and L2 caches we have measured earlier.
+
+// I did not do a normal SPRT test here,
+// because of historical reasons. This variation
+// is called 1-bit quantized SPRT test, maybe? I don't know actually.
+// But it works well.
 
 struct BitSprtParams {
     f64 alpha;
@@ -792,6 +1266,24 @@ BitSprtResult bit_sprt(
 
 ////////////////////////////////////
 
+
+// To measure line sizes, we use the capability of
+// do_reads to work on two RNGs for operations of different parity.
+// On even iterations we read from assumed beginnings of cache lines,
+// and on odd iterations we read from assumed ends of cache lines.
+
+// Example of access pattern if cache size = 32, assumed line_size = 4:
+// x is even read, y is odd read
+// |    |    |x   |    |    |    |    |    | (y omitted)
+// |    |    |    |x   |    |    |    |    | (y omitted)
+// |    |    |    |    |    |    |x   |    | (y omitted)
+// |    |    |   y|    |x   |    |    |    |
+// |x   |    |    |   y|    |    |    |    |
+// |    |x   |    |    |    |    |   y|    |
+// |    |    |    |    |   y|    |    |    | (x omitted)
+// |   y|    |    |    |    |    |    |    | (x omitted)
+// |    |   y|    |    |    |    |    |    | (x omitted)
+
 namespace line {
     f64 do_sample(Rng &rng1, WorkBuf buf, usize range, u8 line_bits) {
         // preload cache
@@ -829,12 +1321,18 @@ namespace line {
 
         usize range = l1_size * config.l2_to_l1_ratio;
 
+        // If real cache line size is greater or equal than assumed, then
+        // even reads may miss L1, but odd ones are likely to hit L1
+        // because they were loaded before.
         Normal h0 = lerp(
             0.5,
             lerp(1.0 / config.l2_to_l1_ratio, l2, l1),
             l1
         );
 
+        // If real cache line size is less than assumed, then
+        // essentially all reads will be independent and
+        // are equally likely to miss L1.
         Normal h1 = lerp(1.0 / config.l2_to_l1_ratio, l2, l1);
 
         std::stringstream left_text, right_text;
@@ -872,6 +1370,17 @@ namespace line {
 }
 
 ////////////////////////////////////
+
+// To measure associativity, we check which address
+// bits is in tag and which is in set index.
+
+// We will sample for range twice the line size.
+// If we force the bit in set index to be 0, then
+// we can only use half the range and effectively half the cache,
+// meaning we are equally likely to go to L1 or L2.
+// If we force the bit in tag to be 0, then
+// this half the range, but do not affect effective cache size,
+// meaning all reads are likely to hit L1.
 
 namespace associativity {
     f64 do_sample(Rng &rng, WorkBuf buf, usize l1_size, u8 zero_bit_index) {
@@ -946,7 +1455,8 @@ namespace associativity {
 ////////////////////////////////////
 
 int main() {
-    usize buffer_size = std::max(config.max_l1_size, config.max_page_size) * 16;
+
+    usize buffer_size = std::max(config.size2.max_size * config.l2_to_l1_ratio, config.max_page_size) * 4;
     auto *working_buffer = new i8[buffer_size];
     // 13 is always positive, and 0x0D0D0D0D0D0D0D0D does not look like a valid pointer
     // which saves us from data-dependent prefetching
@@ -956,7 +1466,7 @@ int main() {
         (reinterpret_cast<usize>(working_buffer) + config.max_page_size - 1) & ~(config.max_page_size - 1)
     );
 
-    usize l1_size = cache_size::experiment(working_memory);
+    usize l1_size = cache_size2::experiment(working_memory);
     auto [l1, l2] = latency::experiment(working_memory, l1_size);
     auto line_bits = line::experiment(working_memory, l1, l2, l1_size);
     auto associativity = associativity::experiment(working_memory, l1_size, l1, l2, 1 << line_bits);
